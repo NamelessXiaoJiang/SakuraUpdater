@@ -11,6 +11,7 @@ import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.BiFunction;
 
 import javax.annotation.Nullable;
 
@@ -298,19 +300,26 @@ public class FileClient {
      */
     public boolean downloadFile(String fileName, String savePath, @Nullable String expectedMd5, int connections,
             @Nullable ByteProgressListener listener) {
+        return downloadFile(fileName, savePath, expectedMd5, connections, listener, (target, part) -> target) != null;
+    }
+
+    /** 校验后根据目标路径和临时文件选择最终文件名，成功返回实际写入的文件。 */
+    @Nullable
+    public File downloadFile(String fileName, String savePath, @Nullable String expectedMd5, int connections,
+            @Nullable ByteProgressListener listener, BiFunction<File, File, File> resolveTarget) {
         // when heartbeat fails, we cannot download files
         if (heartbeat().heartbeatStatus.isEmpty()) {
             LOGGER.warn("Not connected to the server, cannot download file.");
-            return false;
+            return null;
         } else if (heartbeat().heartbeatStatus.equals("factory")) {
             LOGGER.warn("Server is in factory mode, please retry after the server is ready.");
-            return false;
+            return null;
         }
         File target = new File(savePath);
         File parent = target.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs()) {
             LOGGER.error("Failed to create directory: {}", parent);
-            return false;
+            return null;
         }
         File partFile = new File(savePath + PART_SUFFIX);
         FileByteAccount account = new FileByteAccount(listener);
@@ -337,7 +346,7 @@ public class FileClient {
         if (!ok) {
             account.rollbackAll();
             deleteQuietly(partFile);
-            return false;
+            return null;
         }
 
         String actualMd5 = MD5.calculateMD5(partFile);
@@ -345,27 +354,27 @@ public class FileClient {
             LOGGER.error("MD5 mismatch for {}: expected {}, got {}", fileName, expectedMd5, actualMd5);
             account.rollbackAll();
             deleteQuietly(partFile);
-            return false;
+            return null;
         }
 
         // 校验通过后才动目标文件
-        if (target.exists() && !target.delete()) {
-            LOGGER.error("Failed to delete old file: {}", target);
-            account.rollbackAll();
-            deleteQuietly(partFile);
-            return false;
-        }
         try {
-            Files.move(partFile.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
+            target = resolveTarget.apply(target, partFile);
+            try {
+                Files.move(partFile.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(partFile.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException e) {
             LOGGER.error("Failed to move {} to {}", partFile, target, e);
             account.rollbackAll();
             deleteQuietly(partFile);
-            return false;
+            return null;
         }
 
         LOGGER.debug("Download success: {} ({} bytes, md5={})", fileName, target.length(), actualMd5);
-        return true;
+        return target;
     }
 
     /**

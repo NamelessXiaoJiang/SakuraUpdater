@@ -231,6 +231,8 @@ configurations {
 }
 dependencies {
     downloadProgressTestRuntime 'com.google.code.gson:gson:2.10'
+    // 测试更新改名的禁用模组时读取 NeoForge/Forge 的模组声明。
+    downloadProgressTestRuntime 'com.electronwill.night-config:toml:3.8.3'
     downloadProgressTestRuntime 'org.slf4j:slf4j-api:2.0.9'
     // 让测试里的 FileClient 日志真的打出来：下载失败时能直接看到原因
     downloadProgressTestRuntime 'org.slf4j:slf4j-simple:2.0.9'

@@ -2,11 +2,16 @@ package fun.sakuraspark.sakuraupdater;
 
 import com.sun.net.httpserver.HttpServer;
 
+import fun.sakuraspark.sakuraupdater.config.DataConfig.Data;
+import fun.sakuraspark.sakuraupdater.config.DataConfig.FileData;
+import fun.sakuraspark.sakuraupdater.config.DataConfig.PathData;
 import fun.sakuraspark.sakuraupdater.network.FileClient;
-import fun.sakuraspark.sakuraupdater.network.FileClient.HeartbeatResponse;
+import fun.sakuraspark.sakuraupdater.utils.ClientUpdatePlan;
 import fun.sakuraspark.sakuraupdater.utils.FileUtils;
 import fun.sakuraspark.sakuraupdater.utils.MD5;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
@@ -21,6 +27,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * 通过 downloadProgressTest 运行，只用 JDK 和一个本地 HTTP 测试服务，无需外部测试框架。
@@ -126,8 +134,11 @@ public final class FileClientProgressTest {
             require(client.serverSupportsRanges(),
                     "a single file returning 404 must not disable chunked downloads for everything else");
 
+            for (String mode : List.of("mirror", "push")) {
+                checkDisabledMods(root.resolve(mode), mode, server, client);
+            }
             System.out.println("FileClient progress tests passed: size probe, chunked live progress, empty file, "
-                    + "chunk retry, chunked-to-single fallback, md5 mismatch, missing file.");
+                    + "chunk retry, chunked-to-single fallback, md5 mismatch, missing file, disabled mods.");
         } finally {
             server.stop();
             try (var paths = Files.walk(root)) {
@@ -136,6 +147,110 @@ public final class FileClientProgressTest {
                 }
             }
         }
+    }
+
+    private static void checkDisabledMods(Path dir, String mode, FakeServer server, FileClient client) throws Exception {
+        Files.createDirectories(dir);
+        byte[] original = modJar("META-INF/mods.toml", """
+                [[mods]]
+                modId = "example"
+                [[dependencies.example]]
+                modId = "library"
+                """);
+        Path old = Files.write(dir.resolve("abc-1.jar.disabled"), original);
+        FileData first = entry(dir, "abc-1.jar", original);
+        Data current = version(mode, dir, "1", first);
+        ClientUpdatePlan unchanged = new ClientUpdatePlan(current, current);
+        require(unchanged.downloads.isEmpty() && unchanged.removalCount() == 0,
+                "an intact disabled mod is already installed during a full check");
+
+        byte[] update = modJar("META-INF/neoforge.mods.toml", """
+                [[mods]]
+                modId = "another"
+                [[mods]]
+                modId = "example"
+                [[dependencies.example]]
+                modId = "library"
+                """);
+        FileData sameName = entry(dir, "abc-1.jar", update);
+        ClientUpdatePlan repair = new ClientUpdatePlan(version(mode, dir, "2", sameName), current);
+        require(repair.downloads.equals(List.of(sameName)) && repair.removalCount() == 0,
+                "same-name repair must keep the old file until verified");
+        server.files.put(sameName.sourcePath, update);
+        require(old.toFile().equals(download(client, repair, sameName)), "same-name update must remain disabled");
+        require(Arrays.equals(Files.readAllBytes(old), update), "updated disabled mod contents");
+
+        FileData renamed = entry(dir, "renamed-2.jar", original);
+        byte[] library = modJar("META-INF/mods.toml", "[[mods]]\nmodId = 'library'");
+        FileData other = entry(dir, "library.jar", library);
+        Data latest = version(mode, dir, "3", renamed, other);
+        ClientUpdatePlan plan = new ClientUpdatePlan(latest, current);
+        require(plan.downloads.equals(List.of(renamed, other)) && plan.deletions.isEmpty(),
+                "do not delete the old disabled mod before downloading");
+        server.files.put(renamed.sourcePath, update);
+        require(download(client, plan, renamed) == null && Files.exists(old), "keep disabled state on failed checksum");
+        server.files.put(renamed.sourcePath, original);
+        server.files.put(other.sourcePath, library);
+        ClientUpdatePlan retry = new ClientUpdatePlan(latest, current);
+        Path disabled = dir.resolve("renamed-2.jar.disabled");
+        require(disabled.toFile().equals(download(client, retry, renamed)), "match a renamed mod by ID on retry");
+        require(dir.resolve("library.jar").toFile().equals(download(client, retry, other)), "dependencies stay enabled");
+        require(retry.removeObsoleteDisabled() == 0 && !Files.exists(old), "cleanup after successful downloads");
+        require(!Files.exists(dir.resolve("renamed-2.jar")), "never install a second enabled copy");
+        ClientUpdatePlan recheck = new ClientUpdatePlan(latest, latest);
+        require(recheck.downloads.isEmpty() && recheck.removalCount() == 0, "rechecking must not loop");
+
+        Path enabled = Files.move(disabled, dir.resolve("renamed-2.jar"));
+        ClientUpdatePlan reenabled = new ClientUpdatePlan(latest, latest);
+        require(reenabled.downloads.isEmpty() && reenabled.removalCount() == 0, "respect manual re-enabling");
+        Files.move(enabled, disabled);
+        Path extra = Files.writeString(dir.resolve("extra.jar.disabled"), "no metadata");
+        ClientUpdatePlan removed = new ClientUpdatePlan(version(mode, dir, "4", other), latest);
+        require(removed.removeObsoleteDisabled() == 0 && !Files.exists(disabled), "remove retired managed mods");
+        require(Files.exists(extra) == mode.equals("push"), "preserve push-only extras");
+
+        Path unreadable = Files.writeString(dir.resolve("legacy.jar.disabled"), "no readable mod ID");
+        FileData legacy = entry(dir, "legacy.jar", Files.readAllBytes(unreadable));
+        Data withLegacy = version(mode, dir, "5", legacy, other);
+        ClientUpdatePlan fallback = new ClientUpdatePlan(withLegacy, withLegacy);
+        require(fallback.downloads.isEmpty() && fallback.removalCount() == 0, "match by name without metadata");
+        Path active = Files.writeString(dir.resolve("legacy.jar"), "enabled copy");
+        ClientUpdatePlan both = new ClientUpdatePlan(version(mode, dir, "6", legacy, other), withLegacy);
+        require(both.downloads.equals(List.of(legacy)) && both.resolveTarget(active.toFile(), null).equals(active.toFile()),
+                "an enabled copy takes precedence over an intact disabled copy");
+        require(both.removalCount() == (mode.equals("mirror") ? 1 : 0), "push keeps unmanaged duplicate copies");
+    }
+
+    private static File download(FileClient client, ClientUpdatePlan plan, FileData file) {
+        return client.downloadFile(file.sourcePath, file.targetPath, file.md5, 1, null, plan::resolveTarget);
+    }
+
+    private static byte[] modJar(String name, String metadata) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry(name));
+            zip.write(metadata.getBytes(StandardCharsets.UTF_8));
+        }
+        return bytes.toByteArray();
+    }
+
+    private static FileData entry(Path dir, String name, byte[] content) {
+        FileData file = new FileData();
+        file.sourcePath = "mods/" + name;
+        file.targetPath = dir.resolve(name).toString().replace(File.separatorChar, '/');
+        file.md5 = MD5.calculateMD5(content);
+        return file;
+    }
+
+    private static Data version(String mode, Path dir, String version, FileData... files) {
+        PathData path = new PathData();
+        path.model = mode;
+        path.targetPath = dir.toString();
+        path.files = List.of(files);
+        Data data = new Data();
+        data.version = version;
+        data.paths = List.of(path);
+        return data;
     }
 
     /** 第 index 个分块的起始偏移，与 FileClient 的分块算法保持一致 */
