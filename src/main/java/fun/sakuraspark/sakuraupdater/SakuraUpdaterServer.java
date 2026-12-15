@@ -34,11 +34,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import net.neoforged.neoforge.event.RegisterCommandsEvent;
-import net.neoforged.neoforge.server.ServerLifecycleHooks;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.ModLoadingContext;
-import net.neoforged.fml.config.ModConfig;
+import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.server.ServerLifecycleHooks;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.ModLoadingContext;
+import net.minecraftforge.fml.config.ModConfig;
 
 //@Mod.EventBusSubscriber(value = Dist.DEDICATED_SERVER, modid = SakuraUpdater.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public class SakuraUpdaterServer {
@@ -54,7 +54,7 @@ public class SakuraUpdaterServer {
     private static final long WATCHDOG_NOTIFY_INTERVAL = 30_000; // 30秒
 
     SakuraUpdaterServer() {
-        ModLoadingContext.get().getActiveContainer().registerConfig(ModConfig.Type.COMMON, ServerConfig.SPEC);
+        ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON, ServerConfig.SPEC);
         if (!DataConfig.connectToDatabase("config/sakuraupdater-database.db")) {
             throw new IllegalStateException(
                     "Failed to initialize SakuraUpdater database; see dependency/database errors above.");
