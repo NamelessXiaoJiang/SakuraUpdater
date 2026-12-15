@@ -2,22 +2,19 @@ package fun.sakuraspark.sakuraupdater;
 
 import org.slf4j.Logger;
 
-import com.google.gson.Gson;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
-import com.mojang.datafixers.util.Pair;
 import com.mojang.logging.LogUtils;
 
 import fun.sakuraspark.sakuraupdater.config.ClientConfig;
 import fun.sakuraspark.sakuraupdater.config.DataConfig.Data;
 import fun.sakuraspark.sakuraupdater.config.DataConfig.FileData;
-import fun.sakuraspark.sakuraupdater.config.DataConfig.PathData;
 import fun.sakuraspark.sakuraupdater.gui.FixScreen;
 import fun.sakuraspark.sakuraupdater.gui.TestScreen;
 import fun.sakuraspark.sakuraupdater.gui.UpdateCheckScreen;
 import fun.sakuraspark.sakuraupdater.gui.UpdateScreen;
 import fun.sakuraspark.sakuraupdater.network.FileClient;
+import fun.sakuraspark.sakuraupdater.utils.ClientUpdatePlan;
 import fun.sakuraspark.sakuraupdater.utils.FileUtils;
-import fun.sakuraspark.sakuraupdater.utils.MD5;
 import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
@@ -37,9 +34,7 @@ import static net.minecraft.commands.Commands.*;
 
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,7 +48,6 @@ public class SakuraUpdaterClient {
 
     private FileClient file_client;
     private Data last_update_data = null; // 上次更新的数据
-    private Data current_update_data = null; // 当前更新的数据，只有存在push时才会有
     private List<Data> changelog = null; // 更新日志（从当前版本到最新版本）
     // 无文件变化时本地版本会提前更新，日志请求和重试仍需使用本次检查开始时的版本。
     private String changelogFromVersion;
@@ -121,7 +115,7 @@ public class SakuraUpdaterClient {
     private long last_publish_ms;
 
     private int download_failures = -1; // 更新失败次数
-    Pair<List<File>, List<FileData>> integrityCheckResult;
+    private ClientUpdatePlan integrityCheckResult;
 
     // 自动弹出更新界面的状态机，只在渲染线程访问
     private enum ShowState {
@@ -308,95 +302,31 @@ public class SakuraUpdaterClient {
     }
 
     public boolean integrityCheck() {
-        //TODO: this shit needs to be rebuild！
-        //TODO: 先删除在下载有点危险
-        resetProgress(); // 重置进度
-        integrityCheckResult = new Pair<List<File>, List<FileData>>(new ArrayList<>(), new ArrayList<>());
-        if (getLastUpdateData() == null) {
+        resetProgress();
+        integrityCheckResult = null;
+        Data latest = getLastUpdateData();
+        if (latest == null) {
             return false;
         }
-        if (last_update_data.paths == null || last_update_data.paths.isEmpty()) {
-            // 服务端这个版本的文件清单是空的（被旧版 data edit 清空过、commit 时 SYNC_DIR 是空的、或该版本没 commit 好）。
-            // 这里必须"响亮失败"：异常会被 UpdateCheckScreen 的 try/catch 接住并显示"检查失败"；
-            // 不能返回 false，否则界面会当成"只有服务端更新"从而静默放行玩家进服（而且什么都没同步）。
-            throw new IllegalStateException("Server version " + last_update_data.version
-                    + " has an empty file list, run 'data repair " + last_update_data.version
+        if (latest.paths == null || latest.paths.isEmpty()) {
+            throw new IllegalStateException("Server version " + latest.version
+                    + " has an empty file list, run 'data repair " + latest.version
                     + "' on the server to rebuild it.");
         }
-        Gson gson = new Gson();
-        for (PathData pathData : last_update_data.paths) {
-            // 格式错误
-            if (!pathData.model.equals("mirror") && !pathData.model.equals("push")) {
-                LOGGER.warn("Unknown model: {}, skipping integrity check for this path.", pathData.model);
-                continue;
+        Data current = null;
+        if (latest.paths.stream().anyMatch(path -> "push".equals(path.model))) {
+            current = file_client.getUpdateList(ClientConfig.getNowVersion());
+            if (current == null) {
+                throw new IllegalStateException("Failed to fetch current update list from server.");
             }
-            // mirror需要删除
-            if (pathData.model.equals("mirror")) {
-                // 先把清单建成索引，避免为每个本地文件线性扫描整张清单
-                final Map<String, FileData> listedFiles = new HashMap<>();
-                for (FileData fd : pathData.files) {
-                    listedFiles.put(fd.targetPath, fd);
-                }
-                FileUtils.getAllFiles(new File(pathData.targetPath)).forEach(file -> {
-                    FileData fileData = listedFiles.get(file.toString().replace(File.separator, "/")); // 判断是否存
-                    if (fileData == null) {
-                        LOGGER.warn("File {} not in list\nwill be deleted in mirror mode.", file);
-                        integrityCheckResult.getFirst().add(file);
-                    }
-                    if (fileData != null && !fileData.md5.equals(MD5.calculateMD5(file))) {
-                        LOGGER.warn("File {} md5 not match\nwill be removed in mirror mode.", file);
-                        integrityCheckResult.getFirst().add(file); // 文件损坏也删除
-                    }
-
-                });
-            }
-            // push需要删除
-            if (pathData.model.equals("push")) {
-                if (current_update_data == null) {
-                    current_update_data = file_client.getUpdateList(ClientConfig.getNowVersion());
-                    if (current_update_data == null) {
-                        LOGGER.error("Failed to fetch current update list from server.");
-                        return false;
-                    }
-                    LOGGER.info("Current update list fetched successfully: {}", gson.toJson(current_update_data));
-                }
-                if (current_update_data.version != null
-                        && !current_update_data.version.equals(last_update_data.version)) { // 版本不一致时执行，避免""会自动返回最新版本问题
-                    current_update_data.paths.forEach(CurrentPathData -> {
-                        if (CurrentPathData.targetPath.equals(pathData.targetPath)) {
-                            CurrentPathData.files.forEach(file -> {
-                                if (!pathData.files.stream()
-                                        .anyMatch(fileData -> file.targetPath.equals(fileData.targetPath)
-                                                && new File(file.targetPath).exists() && fileData.md5.equals(MD5.calculateMD5(new File(file.targetPath))))) { // 判断是否存在和对比md5
-                                    LOGGER.warn("File {} will be deleted in push mode.", file.targetPath);
-                                    integrityCheckResult.getFirst().add(new File(file.targetPath));
-                                }
-                            });
-                        }
-                    });
-                }
-            }
-            // 需要下载
-            // 先把清单建成索引，避免为每个本地文件线性扫描整张清单
-            final Map<String, File> localFiles = new HashMap<>();
-            for (File localFile : FileUtils.getAllFiles(new File(pathData.targetPath))) {
-                localFiles.put(localFile.toString().replace(File.separator, "/"), localFile);
-            }
-            pathData.files.forEach(fileData -> {
-                File localFile = localFiles.get(fileData.targetPath);
-                if (localFile == null || !fileData.md5.equals(MD5.calculateMD5(localFile))) { // 判断是否存在和对比md5
-                    LOGGER.warn("File {} will be downloaded to {}", fileData.sourcePath + ":" + fileData.md5,
-                            fileData.targetPath);
-                    integrityCheckResult.getSecond().add(fileData);
-                }
-            });
         }
-
-        download_failures = -1; // 重置失败次数
-        if (integrityCheckResult.getFirst().isEmpty() && integrityCheckResult.getSecond().isEmpty()) {
+        ClientUpdatePlan plan = new ClientUpdatePlan(latest, current);
+        integrityCheckResult = plan;
+        download_failures = -1;
+        if (plan.removalCount() == 0 && plan.downloads.isEmpty()) {
             LOGGER.info("No files to remove or download.");
             resetProgress();
-            ClientConfig.setNowVersion(last_update_data.version); // 不需要更新文件但是还是需要更新本地版本号
+            ClientConfig.setNowVersion(latest.version);
             return false;
         }
 
@@ -404,7 +334,7 @@ public class SakuraUpdaterClient {
         // 本改动之前 commit/repair 出来的清单（以及旧服务端）没有 size，留给下载前那轮探测兜底。
         long totalBytes = 0;
         int unknownFiles = 0;
-        for (FileData fileData : integrityCheckResult.getSecond()) {
+        for (FileData fileData : plan.downloads) {
             if (fileData.size > 0) {
                 totalBytes += fileData.size;
             } else {
@@ -416,27 +346,26 @@ public class SakuraUpdaterClient {
             progress_state.totalBytes = totalBytes;
             progress_state.unknownFiles = unknownFiles;
             progress_state.doneFiles = 0;
-            progress_state.totalFiles = integrityCheckResult.getSecond().size();
+            progress_state.totalFiles = plan.downloads.size();
             progress_state.bytesPerSecond = 0;
             progress_state.speedWindowStartMs = 0;
             publishProgress(true);
         }
         LOGGER.info("SakuraUpdater: {} file(s) to download, {} to delete, total {}, {} file(s) without a known size.",
-                integrityCheckResult.getSecond().size(), integrityCheckResult.getFirst().size(),
+                plan.downloads.size(), plan.removalCount(),
                 FileUtils.formatSize(totalBytes), unknownFiles);
         return true;
     }
 
     public void downloadUpdate() {
-        if (download_failures == -1) {
-            download_failures = 0;
-        }
-        if (integrityCheckResult == null) {
+        ClientUpdatePlan plan = integrityCheckResult;
+        if (plan == null) {
             LOGGER.error("downloadUpdate() was called before integrityCheck(), nothing to do.");
+            download_failures = 1;
             return;
         }
-        List<File> toDelete = integrityCheckResult.getFirst();
-        List<FileData> toDownload = integrityCheckResult.getSecond();
+        download_failures = 0;
+        List<FileData> toDownload = plan.downloads;
 
         // 清单里没有体积时先探一遍，否则界面给不出"总共需要多少"这个数。
         // 服务端换成带 size 的清单之后这一步是空转（零请求）。
@@ -452,10 +381,10 @@ public class SakuraUpdaterClient {
         synchronized (this) {
             progress_state.phase = UpdatePhase.DELETING;
             progress_state.doneFiles = 0;
-            progress_state.totalFiles = toDelete.size();
+            progress_state.totalFiles = plan.deletions.size();
             publishProgress(true);
         }
-        for (File file : toDelete) {
+        for (File file : plan.deletions) {
             if (file.delete()) {
                 LOGGER.info("Deleted file: {}", file);
             } else {
@@ -477,10 +406,11 @@ public class SakuraUpdaterClient {
             publishProgress(true);
         }
         for (FileData fileData : toDownload) {
-            if (file_client.downloadFile(fileData.sourcePath, fileData.targetPath, fileData.md5,
-                    ClientConfig.getDownloadConnections(), byteListener)) {
-                LOGGER.info("Downloaded file: {}", fileData.sourcePath);
-                long actualSize = new File(fileData.targetPath).length();
+            File saved = file_client.downloadFile(fileData.sourcePath, fileData.targetPath, fileData.md5,
+                    ClientConfig.getDownloadConnections(), byteListener, plan::resolveTarget);
+            if (saved != null) {
+                LOGGER.info("Downloaded file: {} to {}", fileData.sourcePath, saved);
+                long actualSize = saved.length();
                 synchronized (this) {
                     if (fileData.size <= 0) {
                         progress_state.unknownFiles--;
@@ -496,6 +426,9 @@ public class SakuraUpdaterClient {
                 progress_state.doneFiles++;
                 publishProgress(true);
             }
+        }
+        if (download_failures == 0) {
+            download_failures = plan.removeObsoleteDisabled();
         }
         synchronized (this) {
             progress_state.phase = UpdatePhase.DONE;
